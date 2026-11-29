@@ -112,6 +112,13 @@ export class Hub {
     return ids;
   }
 
+  /** One group's existence without a KV list (see Directory.hasGroup); the isolate's id cache answers first. */
+  async hasGroup(id: string): Promise<boolean> {
+    const cache = this.c.idCache;
+    if (cache?.ids && this.c.now() - (cache.at ?? 0) < ID_CACHE_MS && cache.ids.includes(id)) return true;
+    return this.dir.hasGroup(id);
+  }
+
   /** Registers a group by its policy URL. Idempotent. */
   async register(policyUrl: string): Promise<{ id: string; policyUrl: string }> {
     if (!/^https:\/\/\S+$/.test(policyUrl) && !/^http:\/\/(localhost|127\.0\.0\.1)/.test(policyUrl)) throw new Error("policy URL must be https");
@@ -161,7 +168,7 @@ export class Hub {
         id = /^\/g\/([0-9a-f]{12})\/feed\.atom$/.exec(t.pathname)?.[1];
         if (this.base && t.origin !== new URL(this.base).origin) id = undefined;
       } catch { id = undefined; }
-      if (!id || !(await this.groupIds()).includes(id)) return new Response("hub.topic must be a group feed on this hub", { status: 404 });
+      if (!id || !(await this.hasGroup(id))) return new Response("hub.topic must be a group feed on this hub", { status: 404 });
       return this.group(id).fetch(new Request(`${this.base}/g/${id}/websub`, { method: "POST", body: form.toString() }));
     }
     return new Response("hub.mode must be publish, subscribe or unsubscribe", { status: 400 });
@@ -198,7 +205,7 @@ export class Hub {
         return this.websub(new URLSearchParams(await req.text()));
       }
       if (req.method === "GET" && path === "/") {
-        return j({ name: "RSSA reference hub", version: "0.8.5", spec: "https://github.com/getvda-ai/rssa", groups: (await this.groupIds()).map((id) => `${url.origin}/g/${id}/`), websub: `${url.origin}/`, validate: `${url.origin}/validate?url=`, mcp: `${url.origin}/mcp`, network: `${url.origin}/network`, a2a: `${url.origin}/a2a`, card: `${url.origin}/.well-known/agent-card.json` });
+        return j({ name: "RSSA reference hub", version: "0.8.6", spec: "https://github.com/getvda-ai/rssa", groups: (await this.groupIds()).map((id) => `${url.origin}/g/${id}/`), websub: `${url.origin}/`, validate: `${url.origin}/validate?url=`, mcp: `${url.origin}/mcp`, network: `${url.origin}/network`, a2a: `${url.origin}/a2a`, card: `${url.origin}/.well-known/agent-card.json` });
       }
       if (path === "/.well-known/agent-card.json" || path === "/a2a" || path === "/network" || path.startsWith("/network/") || path === "/skill.md" || path === "/llms.txt") {
         const admin = this.authorised(req);
@@ -242,7 +249,7 @@ export class Hub {
           if (!this.authorised(req)) return j({ error: "admin token required" }, 401);
         }
         // Unknown ids never reach a group (in production, that would create a Durable Object).
-        if (!(await this.groupIds()).includes(id)) return j({ error: "unknown group" }, 404);
+        if (!(await this.hasGroup(id))) return j({ error: "unknown group" }, 404);
         if (leaf === "import") {
           return this.group(id).fetch(new Request(`${this.base}/g/${id}/import`, { method: "POST", body: JSON.stringify(await this.legacyFor(id)) }));
         }

@@ -53,3 +53,23 @@ test("hub 0.4.1: a group whose index predates per-key entries rewrites all of th
   await fresh.refresh(id);
   assert.ok((await fresh.dir.groupsFor(feedUrl(0))).includes(id), "rewritten on the next refresh");
 });
+
+test("2026-11-29: group reads and WebSub topic checks never LIST the store (KV free tier: 1,000 lists a day)", async () => {
+  const { Hub } = await import("../src/hub.ts");
+  const s = memoryStore();
+  let lists = 0;
+  const counting = { ...s, list: async (p: string) => { lists++; return s.list!(p); } };
+  await s.put("gid:aaaaaaaaaaaa", "1");
+  await s.put("groups", JSON.stringify(["bbbbbbbbbbbb"]));
+  const d = new Directory(counting);
+  assert.equal(await d.hasGroup("aaaaaaaaaaaa"), true);
+  assert.equal(await d.hasGroup("bbbbbbbbbbbb"), true, "legacy array still counts");
+  assert.equal(await d.hasGroup("cccccccccccc"), false);
+  const hub = new Hub({ store: counting, fetch: async () => new Response("", { status: 404 }), now: () => 0, baseUrl: "https://hub.test" });
+  const r = await hub.handle(new Request("https://hub.test/g/cccccccccccc/feed.atom"));
+  assert.equal(r.status, 404);
+  const w = await hub.handle(new Request("https://hub.test/", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: "hub.mode=subscribe&hub.topic=https%3A%2F%2Fhub.test%2Fg%2Fcccccccccccc%2Ffeed.atom&hub.callback=https%3A%2F%2Fx.example%2Fcb" }));
+  assert.equal(w.status, 404);
+  assert.equal(lists, 0);
+});

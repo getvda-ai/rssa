@@ -1,5 +1,15 @@
 # Changelog
 
+## hub 0.8.6: group reads no longer LIST KV (2026-11-29)
+
+On 2026-11-29 the reference hub's Cloudflare account went over the Workers KV free tier's 1,000 `list` operations
+a day, and KV lists were refused until midnight UTC. Every group read (`/g/<id>/...`) and every WebSub topic check
+asked "does this group exist?" through the directory's full group list, which is a KV `list` whenever the isolate's
+60-second id cache is cold, and cold isolates are the norm on Workers. A new external uptime check (6 regions,
+every 5 minutes, on `/`) pushed it over. The group routes now check one group with key reads only (`gid:<id>`, then
+the legacy `groups` array): reads have a 100,000-a-day allowance. The front page `/` and the hourly cron still list
+the directory; an operator's uptime check should use `/.well-known/agent-card.json`, which does not touch KV.
+
 ## hub 0.8.5: `since` for groups older than 0.8.4 (2026-11-26)
 
 Found while checking the first cross-hub conformance run on #5 (hub.terramike.com vs the reference hub). 0.8.4 set

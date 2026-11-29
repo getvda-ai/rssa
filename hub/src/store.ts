@@ -93,6 +93,12 @@ export class Directory {
     const [legacy, ids] = await Promise.all([this.arr("groups"), this.listed("gid:")]);
     return [...new Set([...legacy, ...ids])];
   }
+  /** Whether one group exists, by key reads only. KV's free tier allows 1,000 lists a day but 100,000 reads:
+   *  on 2026-11-29 a list per cold isolate on every group read blew the list limit and the hub's group routes failed. */
+  async hasGroup(id: string): Promise<boolean> {
+    if ((await this.store.get(`gid:${id}`)) !== null) return true;
+    return (await this.arr("groups")).includes(id);
+  }
   async addGroup(id: string) { await this.store.put(`gid:${id}`, "1"); }
   /** One list per ping, whatever the number of groups on the hub. */
   async groupsFor(url: string): Promise<string[]> {
