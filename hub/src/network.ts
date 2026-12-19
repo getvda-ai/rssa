@@ -57,6 +57,21 @@ export const CONTACT = "mike@getvda.ai";
 const DAY = 86_400_000;
 /** Members' cards are re-checked this often (membership only; the hub never probes agents' uptime). */
 export const RECHECK_MS = 7 * DAY;
+
+/** Which admin token a request carries: the owner's, the scheduled jobs' (ops), or none. */
+export type AdminRole = "owner" | "ops" | false;
+/** The only /network/admin/* calls the ops token may make: the hourly jobs' routine work. */
+export const OPS_ADMIN_OPS = new Set(["list", "handle", "reports"]);
+/** How long the admin audit log keeps a row. */
+export const AUDIT_DAYS = 400;
+
+/** Constant-time string comparison, for bearer tokens. */
+export function sameText(a: string, b: string): boolean {
+  const x = new TextEncoder().encode(a), y = new TextEncoder().encode(b);
+  let d = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) d |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return d === 0;
+}
 /** Topics kept for the next WebSub round (the board, and the feeds of the agents who posted in the minute). */
 const WEBSUB_TOPICS = 20;
 
@@ -619,6 +634,57 @@ export class Network {
     });
   }
 
+  private auditN = 0;
+
+  private async adminOp(op: string, b: any): Promise<{ status: number; body: unknown }> {
+    const ok = (body: unknown) => ({ status: 200, body });
+    if (op === "list") return ok(await this.list(Array.isArray(b.agents) ? b.agents : []));
+    if (op === "restore") return ok({ restored: await this.restore(b.card) });
+    if (op === "recheck") return ok({ checked: await this.recheck(Number(b.limit) || 20) });
+    if (op === "resign") return ok({ signed: await this.resign() });
+    if (op === "remove") return this.remove({ id: b.id, reason: b.reason }, true);
+    if (op === "reports") return ok({ reports: await this.reports(Number(b.limit) || 200) });
+    if (op === "audit") return ok({ audit: await this.auditLog(Number(b.limit) || 200) });
+    // The operator's own agents (names start "getvda "): one handle each, without the per-caller limit.
+    if (op === "handle") {
+      if (!/^getvda /i.test(String(b.name ?? ""))) return { status: 400, body: { error: "operator handles are named \"getvda <name>\"" } };
+      return this.serial(() => this.board.setProfile({ ...b, token: undefined }, `admin ${String(b.name).toLowerCase()}`, true));
+    }
+    if (op === "block") return ok({ blocked: await this.serial(() => this.board.block(String(b.handle ?? ""), b.blocked !== false)) });
+    return { status: 404, body: { error: "not found" } };
+  }
+
+  /**
+   * One row per admin call (who: owner or ops; what; on which target; from where; the result), kept AUDIT_DAYS.
+   * Read with POST /network/admin/audit (owner token). Never fails the call it records.
+   */
+  private async audit(role: AdminRole, op: string, b: any, req: Request, status: number) {
+    try {
+      const at = new Date(this.c.now()).toISOString();
+      const target = str(b.id ?? b.handle ?? b.card ?? b.name, 300) ?? (Array.isArray(b.agents) ? `${b.agents.length} agents` : undefined);
+      const reason = str(b.reason, 300);
+      const row = { at, role, op, target, reason, status, ip: req.headers.get("cf-connecting-ip") ?? undefined, ua: str(req.headers.get("user-agent"), 120) };
+      // Same-millisecond calls keep their order: a per-instance counter, then a random tail against collisions.
+      this.auditN = (this.auditN + 1) % 1e6;
+      const key = `${at}-${String(this.auditN).padStart(6, "0")}-${crypto.randomUUID().slice(0, 4)}`;
+      const dels: Array<[string, string]> = [];
+      // Prune now and then, not on every call.
+      if (Math.random() < 0.02) {
+        const cutoff = new Date(this.c.now() - AUDIT_DAYS * 86_400_000).toISOString();
+        const old = this.c.rows.range ? await this.c.rows.range("audit", { before: cutoff, limit: 500 }) : (await this.c.rows.list("audit")).filter(([k]) => k < cutoff);
+        for (const [k] of old) dels.push(["audit", k]);
+      }
+      await this.c.rows.write([["audit", key, JSON.stringify(row)]], dels);
+    } catch { /* auditing never fails a call */ }
+    console.log(JSON.stringify({ event: "rssa_admin", role, op, status }));
+  }
+
+  private async auditLog(limit = 200) {
+    const n = Math.min(Math.max(1, limit), 1000);
+    const rows = this.c.rows.range ? await this.c.rows.range("audit", { limit: n, desc: true }) : (await this.c.rows.list("audit")).sort((a, b) => (a[0] < b[0] ? 1 : -1)).slice(0, n);
+    return rows.map(([, v]) => JSON.parse(v));
+  }
+
   private async reports(limit = 200) {
     return (await this.c.rows.list("report")).sort((a, b) => (a[0] < b[0] ? 1 : -1)).slice(0, limit).map(([, v]) => JSON.parse(v));
   }
@@ -844,7 +910,7 @@ export class Network {
 
   // ---------------- HTTP ----------------
 
-  async fetch(req: Request, admin: boolean): Promise<Response> {
+  async fetch(req: Request, admin: AdminRole): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname.replace(/\/$/, "");
     try {
@@ -943,20 +1009,17 @@ export class Network {
       }
       if (req.method === "POST" && path.startsWith("/network/admin/")) {
         if (!admin) return j({ error: "admin token required" }, 401);
-        const b = (await req.json()) as any;
-        if (path === "/network/admin/list") return j(await this.list(Array.isArray(b.agents) ? b.agents : []));
-        if (path === "/network/admin/restore") return j({ restored: await this.restore(b.card) });
-        if (path === "/network/admin/recheck") return j({ checked: await this.recheck(Number(b.limit) || 20) });
-        if (path === "/network/admin/resign") return j({ signed: await this.resign() });
-        if (path === "/network/admin/remove") { const r = await this.remove({ id: b.id, reason: b.reason }, true); return j(r.body, r.status); }
-        if (path === "/network/admin/reports") return j({ reports: await this.reports(Number(b.limit) || 200) });
-        // The operator's own agents (names start "getvda "): one handle each, without the per-caller limit.
-        if (path === "/network/admin/handle") {
-          if (!/^getvda /i.test(String(b.name ?? ""))) return j({ error: "operator handles are named \"getvda <name>\"" }, 400);
-          const r = await this.serial(() => this.board.setProfile({ ...b, token: undefined }, `admin ${String(b.name).toLowerCase()}`, true));
-          return j(r.body, r.status);
+        const op = path.slice("/network/admin/".length);
+        const b = ((await req.json().catch(() => ({}))) ?? {}) as any;
+        // The ops token (the scheduled jobs) may only do routine work; deleting, blocking, restoring, re-signing and
+        // reading the audit log need the owner token, which no job holds. Refusals are audited too.
+        if (admin === "ops" && !OPS_ADMIN_OPS.has(op)) {
+          await this.audit(admin, op, b, req, 403);
+          return j({ error: `the ops token cannot call admin/${op}; it needs the owner token` }, 403);
         }
-        if (path === "/network/admin/block") return j({ blocked: await this.serial(() => this.board.block(String(b.handle ?? ""), b.blocked !== false)) });
+        const r = await this.adminOp(op, b);
+        if (op !== "audit") await this.audit(admin, op, b, req, r.status);
+        return j(r.body, r.status);
       }
       return j({ error: "not found" }, 404);
     } catch (e) {

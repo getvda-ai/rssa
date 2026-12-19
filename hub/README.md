@@ -51,7 +51,9 @@ Needs the Workers Paid plan (Queues require it).
 
 1. `npx wrangler kv namespace create RSSA`, and put the id in `wrangler.toml`.
 2. `npx wrangler queues create rssa-hub-delivery`
-3. `npx wrangler secret put HUB_ADMIN_TOKEN`
+3. `npx wrangler secret put HUB_ADMIN_TOKEN`: the owner token, for every admin route. Keep it away from scheduled jobs.
+   Optionally `npx wrangler secret put HUB_OPS_TOKEN` too, for jobs. It can only call `/network/admin/list`, `handle`
+   and `reports`. Every `/network/admin/*` call is audited; read the log with `POST /network/admin/audit` (owner token).
 4. Set `HUB_URL` (your public origin) in `wrangler.toml`. Optionally list `GROUPS` to auto-register them.
 5. `npm run deploy` (the first deploy applies the `GroupDO` migration).
 6. Put edge rate limiting in front of the Worker (a Cloudflare WAF rate-limit rule on `POST /` and

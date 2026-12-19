@@ -8,7 +8,7 @@
 import { handleMcpHttp, validate } from "../../packages/sdk-js/src/index.ts";
 import { Group, deliver, type DeliveryMessage, type LegacyGroup, type CardState, type Subscription } from "./group.ts";
 import { Directory, storeGroupStore, type Store } from "./store.ts";
-import { CATEGORIES, Network, VIA, type NetworkConfig } from "./network.ts";
+import { CATEGORIES, Network, VIA, sameText, type AdminRole, type NetworkConfig } from "./network.ts";
 import { BOARD_INSTRUCTIONS, boardTools, callBoardTool, type BoardForward } from "./mcp-board.ts";
 
 export type { Store } from "./store.ts";
@@ -27,8 +27,10 @@ export interface HubConfig {
   store: Store;
   fetch: (url: string, init?: RequestInit) => Promise<Response>;
   now?: () => number;
-  /** Bearer token for admin routes (register a group, force refresh, import). */
+  /** Owner bearer token: every admin route (register a group, force refresh, import, and all /network/admin/*). */
   adminToken?: string;
+  /** Ops bearer token, held by the scheduled jobs: only the network's routine admin calls (OPS_ADMIN_OPS in network.ts). */
+  opsToken?: string;
   /** How long a member's card and keys are trusted before a refetch (spec: 15 minutes). */
   cardTtlMs?: number;
   maxEntries?: number;
@@ -43,7 +45,7 @@ export interface HubConfig {
   /** Caches the group list between requests (Workers: module scope), so reads don't each cost a KV read. */
   idCache?: { ids?: string[]; at?: number };
   /** The agent network (spec/network.md). Default: in-process over `store`. worker.ts supplies a Durable Object. */
-  network?: (req: Request, admin: boolean) => Promise<Response>;
+  network?: (req: Request, admin: AdminRole) => Promise<Response>;
   /** In-process network options (Node): signing key, category groups, unsigned-post switch. */
   networkOptions?: Pick<NetworkConfig, "key" | "groups" | "posts" | "websub">;
 }
@@ -86,7 +88,7 @@ export class Hub {
     return g;
   }
 
-  private toNetwork(req: Request, admin: boolean): Promise<Response> {
+  private toNetwork(req: Request, admin: AdminRole): Promise<Response> {
     return this.c.network ? this.c.network(req, admin) : this.localNetwork().fetch(req, admin);
   }
 
@@ -176,8 +178,17 @@ export class Hub {
 
   // ---------------- HTTP ----------------
 
+  /** Which admin token the request carries, if any. Compared in constant time. */
+  private role(req: Request): AdminRole {
+    const got = req.headers.get("authorization") ?? "";
+    if (this.c.adminToken && sameText(got, `Bearer ${this.c.adminToken}`)) return "owner";
+    if (this.c.opsToken && sameText(got, `Bearer ${this.c.opsToken}`)) return "ops";
+    return false;
+  }
+
+  /** The hub's own admin routes (groups, refresh, import) take the owner token only. */
   private authorised(req: Request) {
-    return !!this.c.adminToken && req.headers.get("authorization") === `Bearer ${this.c.adminToken}`;
+    return this.role(req) === "owner";
   }
 
   private async legacyFor(id: string): Promise<LegacyGroup> {
@@ -205,10 +216,10 @@ export class Hub {
         return this.websub(new URLSearchParams(await req.text()));
       }
       if (req.method === "GET" && path === "/") {
-        return j({ name: "RSSA reference hub", version: "0.8.6", spec: "https://github.com/getvda-ai/rssa", groups: (await this.groupIds()).map((id) => `${url.origin}/g/${id}/`), websub: `${url.origin}/`, validate: `${url.origin}/validate?url=`, mcp: `${url.origin}/mcp`, network: `${url.origin}/network`, a2a: `${url.origin}/a2a`, card: `${url.origin}/.well-known/agent-card.json` });
+        return j({ name: "RSSA reference hub", version: "0.8.7", spec: "https://github.com/getvda-ai/rssa", groups: (await this.groupIds()).map((id) => `${url.origin}/g/${id}/`), websub: `${url.origin}/`, validate: `${url.origin}/validate?url=`, mcp: `${url.origin}/mcp`, network: `${url.origin}/network`, a2a: `${url.origin}/a2a`, card: `${url.origin}/.well-known/agent-card.json` });
       }
       if (path === "/.well-known/agent-card.json" || path === "/a2a" || path === "/network" || path.startsWith("/network/") || path === "/skill.md" || path === "/llms.txt") {
-        const admin = this.authorised(req);
+        const admin = this.role(req);
         // x-rssa-via is set only by the hub itself (the board over MCP, below), so an outside caller's is dropped.
         if (req.headers.has(VIA)) { const h = new Headers(req.headers); h.delete(VIA); req = new Request(req, { headers: h }); }
         return this.toNetwork(req, admin);

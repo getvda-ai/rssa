@@ -9,7 +9,7 @@ import { DurableObject } from "cloudflare:workers";
 import { Hub, groupId, type GroupHandle } from "./hub.ts";
 import { Group, deliver, type DeliveryMessage } from "./group.ts";
 import { Directory, MAX_ROW_BYTES, type GroupStore, type Store } from "./store.ts";
-import { Network } from "./network.ts";
+import { Network, type AdminRole } from "./network.ts";
 import { keyFromJwk, type RssaKey } from "../../packages/sdk-js/src/index.ts";
 
 export interface Env {
@@ -20,6 +20,8 @@ export interface Env {
   LIMIT_WRITE?: RateLimit;
   LIMIT_READ?: RateLimit;
   HUB_ADMIN_TOKEN?: string;
+  /** Held by the scheduled jobs: routine network admin only (list, handle, reports). */
+  HUB_OPS_TOKEN?: string;
   HUB_URL?: string;
   /** Comma-separated policy URLs registered by the hourly cron (optional; POST /groups also works). */
   GROUPS?: string;
@@ -168,7 +170,7 @@ export class NetworkDO extends DurableObject<Env> {
     })());
   }
 
-  async handle(req: Request, admin: boolean): Promise<Response> { return (await this.network()).fetch(req, admin); }
+  async handle(req: Request, admin: AdminRole): Promise<Response> { return (await this.network()).fetch(req, admin); }
   async recheck(limit: number) { const n = await this.network(); await n.flushWebSub(); return n.recheck(limit); }
 }
 
@@ -188,7 +190,7 @@ const groupHandle = (env: Env) => (id: string): GroupHandle => {
 const idCache: { ids?: string[]; at?: number } = {};
 
 const hub = (env: Env, ctx?: ExecutionContext) => new Hub({
-  store: kv(env.RSSA), fetch: timedFetch, adminToken: env.HUB_ADMIN_TOKEN, baseUrl: env.HUB_URL,
+  store: kv(env.RSSA), fetch: timedFetch, adminToken: env.HUB_ADMIN_TOKEN, opsToken: env.HUB_OPS_TOKEN, baseUrl: env.HUB_URL,
   group: groupHandle(env), defer: ctx ? (p) => ctx.waitUntil(p) : undefined, legacy: kv(env.RSSA), idCache,
   network: (req, admin) => networkStub(env).handle(req, admin),
 });

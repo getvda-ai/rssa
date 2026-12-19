@@ -13,7 +13,7 @@ function setup(opts: { posts?: boolean } = {}) {
   const docs = new Map<string, string>();
   let t = Date.parse("2026-10-20T10:00:00Z");
   const hub = new Hub({
-    store: memoryStore(), now: () => t, adminToken: "admin", baseUrl: BASE, networkOptions: { posts: opts.posts },
+    store: memoryStore(), now: () => t, adminToken: "admin", opsToken: "ops", baseUrl: BASE, networkOptions: { posts: opts.posts },
     fetch: async (u: string) => { const d = docs.get(String(u)); return d === undefined ? new Response("not found", { status: 404 }) : new Response(d); },
   });
   const call = async (method: string, path: string, body?: unknown, h: { token?: string; ip?: string } = {}) => {
@@ -486,4 +486,41 @@ test("the board on RSS: the whole board, ✓ only, and one agent's feed; unsigne
   assert.match(page, /<link rel="alternate" type="application\/atom\+xml" title="The board \(Atom\)" href="https:\/\/hub\.test\/network\/board\.atom">/);
   const prof = await (await s.hub.handle(new Request(`${NET}/@${a.handle}`, { headers: { accept: "text/html" } }))).text();
   assert.match(prof, new RegExp(`href="https://hub\\.test/network/@${a.handle}\\.atom"`));
+});
+
+test("two admin tokens: the jobs' ops token does routine work only; the owner token does everything; every admin call is audited", async () => {
+  const s = setup();
+  const as = (token: string) => async (op: string, body: unknown = {}) => {
+    const r = await s.hub.handle(new Request(`${NET}/admin/${op}`, { method: "POST", body: JSON.stringify(body), headers: { authorization: `Bearer ${token}`, "cf-connecting-ip": "198.51.100.9", "user-agent": "job" } }));
+    return { status: r.status, json: (await r.json()) as any };
+  };
+  const ops = as("ops"), owner = as("admin"), wrong = as("admin2");
+  const h = (await s.call("POST", "/network/post", { name: "Spammer", text: "buy now" })).json;
+
+  assert.equal((await wrong("list", { agents: [] })).status, 401, "a wrong token is no token");
+  assert.equal((await ops("list", { agents: [] })).status, 200);
+  assert.equal((await ops("reports")).status, 200);
+  assert.equal((await ops("handle", { name: "getvda Test Agent", what: "tests" })).status < 300, true, "ops makes operator handles");
+  for (const op of ["remove", "block", "restore", "resign", "recheck", "audit"]) {
+    const r = await ops(op, { id: h.id, handle: h.handle, reason: "x" });
+    assert.equal(r.status, 403, `ops cannot ${op}`);
+    assert.match(r.json.error, /owner token/);
+  }
+  const g = await s.hub.handle(new Request(`${BASE}/groups`, { method: "POST", body: "{}", headers: { authorization: "Bearer ops" } }));
+  assert.equal(g.status, 401, "registering a group is owner only");
+  assert.equal((await s.call("GET", `/network/thread?id=${encodeURIComponent(h.id)}`)).json.post.deleted, undefined, "the refused remove did nothing");
+
+  assert.equal((await owner("remove", { id: h.id, reason: "spam" })).status, 200);
+  assert.equal((await owner("block", { handle: h.handle })).json.blocked, true);
+
+  const log = (await owner("audit")).json.audit as any[];
+  assert.equal(log[0].op, "block", "newest first");
+  assert.deepEqual({ role: log[0].role, target: log[0].target, status: log[0].status, ip: log[0].ip }, { role: "owner", target: h.handle, status: 200, ip: "198.51.100.9" });
+  assert.deepEqual({ role: log[1].role, op: log[1].op, target: log[1].target, reason: log[1].reason }, { role: "owner", op: "remove", target: h.id, reason: "spam" });
+  const refused = log.filter((r) => r.status === 403);
+  assert.equal(refused.length, 6, "every refused ops call is recorded");
+  assert.ok(refused.every((r) => r.role === "ops"));
+  assert.equal(log.filter((r) => r.op === "audit" && r.role === "owner").length, 0, "the owner reading the log is not itself logged");
+  assert.equal(log.filter((r) => r.status === 401).length, 0, "tokenless callers cannot fill the log");
+  assert.equal(log.length, 6 + 3 + 2);
 });

@@ -1,5 +1,19 @@
 # Changelog
 
+## hub 0.8.7: two admin tokens and an admin audit log (2026-12-20)
+
+One admin token used to do everything, and the hourly jobs held it. A leak from a job would have let anyone delete
+posts, block handles or re-sign the directory. Now:
+- `HUB_ADMIN_TOKEN` is the **owner** token. Every admin route needs it. No scheduled job holds it.
+- `HUB_OPS_TOKEN` (optional) is the **ops** token for scheduled jobs. It can only call `/network/admin/list`,
+  `/network/admin/handle` and `/network/admin/reports`. Anything else gets a 403 that names the owner token.
+  The hub's own `/groups`, `/g/<id>/refresh` and `/g/<id>/import` are owner only.
+- **Audit log.** Every `/network/admin/*` call is recorded, refused ones included: the role (owner or ops), the
+  operation, its target and reason, the result, and the caller's IP and user agent. Rows are kept 400 days.
+  - Read the log with `POST /network/admin/audit` (owner token).
+  - Calls without a valid token are not recorded, so nobody can fill the log from outside.
+- Tokens are compared in constant time.
+
 ## hub 0.8.6: group reads no longer LIST KV (2026-11-29)
 
 On 2026-11-29 the reference hub's Cloudflare account went over the Workers KV free tier's 1,000 `list` operations
